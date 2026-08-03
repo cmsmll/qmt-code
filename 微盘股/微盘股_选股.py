@@ -3,8 +3,8 @@
 微盘股选股
 ==========
 选股逻辑:
-  1. 剔除北证、ST/PT、停牌、风险警示及黑名单股票
-  2. 按总股本(TotalVolume/TotalVolumn)×选股时点收盘价计算总市值，取最小的 POOL_SIZE 只
+  1. 剔除北证、ST/PT、停牌、风险警示、上市不满 MIN_LISTED_DAYS 天及黑名单股票
+  2. 按总股本(TotalVolumn)×选股时点收盘价计算总市值，取最小的 POOL_SIZE 只
   3. 按选股日之前已公告的净利润同比增长率，取 TOP_GROWTH 只
   4. 按选股时点收盘价升序，取 TARGET_NUM 只
 
@@ -33,6 +33,7 @@ TOP_GROWTH = 80 # 净利润同比增长率最高的股票数量
 TARGET_NUM = 40 # 最终选股数量
 BATCH_SIZE = 200 # 行情批次读取数量，过大可能导致行情读取失败
 TRADING_CALENDAR_CODE = '000300.SH' # 交易日历基准，选股时点的行情和前收价都从该股票读取。
+MIN_LISTED_DAYS = 365 # 剔除上市不满该天数的股票，默认365天(约一年)
 
 # None: 使用当前策略周期的最近一根K线。
 # 也可填写 "20250131"、"2025-01-31"、"20250131144500"、
@@ -76,13 +77,13 @@ def init(C):
         print(f"  [失败] 股票列表读取失败: {error}")
         return
 
-    filtered, filter_stats = _filter_stocks(C, all_stocks, blacklist)
+    filtered, filter_stats = _filter_stocks(C, all_stocks, blacklist, context['trade_date'])
     progress_lines.extend((
         f"\n   股票池   全市场 {len(all_stocks)} | 可用 {len(filtered)} | "
         f"黑名单剔除 {filter_stats['blacklist']}",
         f"  常规剔除  北证 {filter_stats['bj']} | ST/PT {filter_stats['st']} | "
         f"停牌/风险 {filter_stats['risk']} | 无详情 {filter_stats['no_detail']} | "
-        f"总股本无效 {filter_stats['shares']}",
+        f"总股本无效 {filter_stats['shares']} | 上市不满{MIN_LISTED_DAYS}天 {filter_stats['new_listing']}",
     ))
     if not filtered:
         progress_lines.append("  [结束] 没有可参与选股的股票")
@@ -142,6 +143,8 @@ def _validate_parameters():
         raise ValueError('POOL_SIZE 必须是大于等于 TOP_GROWTH 的整数')
     if not (isinstance(BATCH_SIZE, int) and BATCH_SIZE > 0):
         raise ValueError('BATCH_SIZE 必须是正整数')
+    if not (isinstance(MIN_LISTED_DAYS, int) and MIN_LISTED_DAYS >= 0):
+        raise ValueError('MIN_LISTED_DAYS 必须是非负整数')
 
 
 def _initialize_csv(path, header):
@@ -345,8 +348,9 @@ def _parse_blacklist_entries(entries):
     return codes, invalid_entries
 
 
-def _filter_stocks(C, stocks, blacklist):
-    stats = {'blacklist': 0, 'bj': 0, 'st': 0, 'risk': 0, 'no_detail': 0, 'shares': 0}
+def _filter_stocks(C, stocks, blacklist, trade_date):
+    stats = {'blacklist': 0, 'bj': 0, 'st': 0, 'new_listing': 0, 'risk': 0, 'no_detail': 0, 'shares': 0}
+    select_date = _dt.datetime.strptime(trade_date, '%Y%m%d').date()
     result = []
     seen = set()
 
@@ -374,6 +378,11 @@ def _filter_stocks(C, stocks, blacklist):
         if 'ST' in upper_name or 'PT' in upper_name:
             stats['st'] += 1
             continue
+        # 上市不满 MIN_LISTED_DAYS 天(与ST同级过滤)；上市时间缺失无法判定时同样剔除
+        listed_date = _parse_listed_date(info.get('OpenDate'))
+        if listed_date is None or (select_date - listed_date).days < MIN_LISTED_DAYS:
+            stats['new_listing'] += 1
+            continue
         status = info.get('InstrumentStatus')
         try:
             has_risk_status = status is not None and float(status) > 0
@@ -383,7 +392,7 @@ def _filter_stocks(C, stocks, blacklist):
             stats['risk'] += 1
             continue
 
-        total_shares = info.get('TotalVolume') or info.get('TotalVolumn', 0)
+        total_shares = info.get('TotalVolumn', 0)
         try:
             total_shares = float(total_shares)
         except (TypeError, ValueError):
@@ -694,6 +703,44 @@ def _index_datetime(value):
 def _format_datetime(value, show_time):
     parsed = _dt.datetime.strptime(value, '%Y%m%d%H%M%S')
     return parsed.strftime('%Y-%m-%d %H:%M:%S' if show_time else '%Y-%m-%d')
+
+
+def _parse_listed_date(value):
+    """把 get_instrumentdetail 的上市时间(OpenDate)解析为 date；无法解析时返回 None。
+
+    兼容 'YYYYMMDD' 字符串/整数、毫秒/秒时间戳、datetime 等格式。
+    """
+    if value is None or str(value).strip() == '':
+        return None
+    if hasattr(value, 'strftime'):
+        try:
+            if hasattr(value, 'date'):
+                return value.date()
+            return _dt.datetime.strptime(str(value)[:10], '%Y-%m-%d').date()
+        except Exception:
+            pass
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        if 19000101 <= number <= 20991231:
+            try:
+                return _dt.datetime.strptime(str(int(number)), '%Y%m%d').date()
+            except ValueError:
+                return None
+        if number > 100000000000:
+            number /= 1000.0
+        try:
+            return _dt.datetime.fromtimestamp(number).date()
+        except (ValueError, OSError, OverflowError):
+            return None
+    digits = ''.join(character for character in str(value) if character.isdigit())
+    if len(digits) >= 8:
+        try:
+            return _dt.datetime.strptime(digits[:8], '%Y%m%d').date()
+        except ValueError:
+            pass
+    return None
 
 
 def _is_daily_period(period):
